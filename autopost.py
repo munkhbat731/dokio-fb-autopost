@@ -22,6 +22,13 @@ HEADERS = {
     )
 }
 
+HIGH_IMPACT_KEYWORDS = [
+    "ai", "artificial intelligence", "openai", "google", "apple", "microsoft",
+    "nvidia", "meta", "tesla", "billion", "funding", "ipo", "acquisition",
+    "launch", "release", "breakthrough", "security", "layoffs", "regulation",
+    "economy", "market",
+]
+
 
 def load_seen() -> list[str]:
     if not SEEN_FILE.exists():
@@ -101,23 +108,74 @@ def find_article_image(entry: dict, link: str) -> str | None:
     return None
 
 
-def pick_new_article(seen: list[str]) -> dict:
+def score_article(
+    title: str,
+    summary: str,
+    feed_index: int,
+    entry_index: int,
+    has_image: bool,
+) -> float:
+    score = 0.0
+
+    # Feed болон entry-ийн байрлалаас хамаарсан суурь оноо
+    score += max(0.0, (len(RSS_FEEDS) - feed_index) * 3.0)
+    score += max(0.0, (15 - entry_index) * 0.5)
+
+    # Зурагтай мэдээнд нэмэлт оноо
+    if has_image:
+        score += 4.0
+
+    # Мэдээний дэлгэрэнгүй байдал
+    clean_summary = re.sub(r"<[^>]+>", " ", summary).strip()
+    if len(clean_summary) > 120:
+        score += 1.5
+
+    # Чухал түлхүүр үгс
+    haystack = f"{title} {clean_summary}".lower()
+    for kw in HIGH_IMPACT_KEYWORDS:
+        if re.search(r"\b" + re.escape(kw) + r"\b", haystack):
+            score += 1.2
+
+    return score
+
+
+def pick_best_article(seen: list[str]) -> dict:
     seen_set = set(seen)
-    for feed_url in RSS_FEEDS:
+    candidates: list[dict] = []
+
+    for feed_index, feed_url in enumerate(RSS_FEEDS):
         parsed = feedparser.parse(feed_url)
-        for entry in parsed.entries[:15]:
+        for entry_index, entry in enumerate(parsed.entries[:10]):
             link = (entry.get("link") or "").strip()
             title = (entry.get("title") or "").strip()
             summary = (entry.get("summary") or entry.get("description") or "").strip()
-            if link and title and link not in seen_set:
-                image_url = find_article_image(entry, link)
-                return {
-                    "title": title,
-                    "summary": summary[:800],
-                    "link": link,
-                    "image_url": image_url,
-                }
-    raise RuntimeError("No new unseen RSS articles found.")
+
+            if not link or not title or link in seen_set:
+                continue
+
+            image_url = find_article_image(entry, link)
+            score = score_article(
+                title=title,
+                summary=summary,
+                feed_index=feed_index,
+                entry_index=entry_index,
+                has_image=bool(image_url),
+            )
+
+            candidates.append({
+                "title": title,
+                "summary": summary[:800],
+                "link": link,
+                "image_url": image_url,
+                "score": score,
+            })
+
+    if not candidates:
+        raise RuntimeError("No new unseen RSS articles found.")
+
+    best = max(candidates, key=lambda item: item["score"])
+    print(f"Selected top article (score={best['score']:.2f}): {best['title']}")
+    return best
 
 
 def generate_mn_post(article: dict) -> str:
@@ -193,7 +251,7 @@ def post_to_facebook(message: str, image_url: str | None = None) -> None:
 
 def main() -> None:
     seen = load_seen()
-    article = pick_new_article(seen)
+    article = pick_best_article(seen)
     post_text = generate_mn_post(article)
     post_to_facebook(post_text, article.get("image_url"))
     seen.append(article["link"])
